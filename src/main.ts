@@ -9,6 +9,7 @@
 import type { PluginContext } from "@voiden/sdk/ui";
 import React from "react";
 import { JwtFakerTab } from "./components/JwtFakerTab";
+import { createTemplateStore } from "./utils/templateStore";
 
 const TAB_ID = "jwt-faker";
 const TAB_TITLE = "JWT Faker";
@@ -18,9 +19,13 @@ const jwtFakerPlugin = (context: PluginContext) => {
     | ((message: string, type?: "info" | "success" | "warning" | "error") => void)
     | undefined;
 
+  // Templates are saved per project in .voiden/jwt-templates.json.
+  const templateStore = createTemplateStore(context.fs);
+
   const TabComponent = (props: any) =>
     React.createElement(JwtFakerTab, {
       ...props,
+      templateStore,
       showToast,
     });
 
