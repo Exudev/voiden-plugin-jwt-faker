@@ -12,8 +12,11 @@ const entry = existsSync('./src/plugin.tsx') ? './src/plugin.tsx'
 // Packages provided by the host app at runtime via window.__voiden_shims__
 const STATIC_SHIMS = {
   'react': `const _s=window.__voiden_shims__['react'];export default _s;export const {useState,useEffect,useCallback,useMemo,useRef,useContext,createContext,forwardRef,memo,Fragment,createElement,cloneElement,Children,StrictMode,Suspense,lazy,isValidElement,Component,PureComponent,createRef,startTransition,useReducer,useLayoutEffect,useImperativeHandle,useDebugValue,useTransition,useDeferredValue,useId}=_s;`,
-  // In Vite dev mode the host may expose jsxDEV instead of jsx — fall back gracefully.
-  'react/jsx-runtime': `const _s=window.__voiden_shims__?.['react/jsx-runtime']??{};const _r=window.__voiden_shims__?.['react']??{};export const jsx=_s.jsx??_s.jsxDEV??_r.createElement;export const jsxs=_s.jsxs??_s.jsxDEV??_r.createElement;export const Fragment=_s.Fragment??_r.Fragment;`,
+  // Look the host's JSX runtime up on each call, not once at load: a plugin can load before the host
+  // registers it. In Vite dev mode the host may expose jsxDEV instead of jsx. The createElement
+  // fallback passes the key as a prop, since jsx(type, props, key) and createElement(type, props,
+  // ...children) put different things in the third argument.
+  'react/jsx-runtime': `const _rt=()=>window.__voiden_shims__?.['react/jsx-runtime']??{};const _ce=(t,p,k)=>{const R=window.__voiden_shims__?.['react']??{};const{children,...rest}=p??{};if(k!==undefined)rest.key=k;return children===undefined?R.createElement(t,rest):Array.isArray(children)?R.createElement(t,rest,...children):R.createElement(t,rest,children);};export const jsx=(t,p,k)=>{const s=_rt();return(s.jsx??s.jsxDEV??_ce)(t,p,k);};export const jsxs=(t,p,k)=>{const s=_rt();return(s.jsxs??s.jsxDEV??_ce)(t,p,k);};export const Fragment=Symbol.for('react.fragment');`,
   'react-dom': `const _s=window.__voiden_shims__['react-dom'];export default _s;export const {createPortal,flushSync,render,unmountComponentAtNode}=_s;`,
   'react-dom/client': `const _s=window.__voiden_shims__['react-dom/client'];export default _s;export const {createRoot,hydrateRoot}=_s;`,
   '@tanstack/react-query': `const _s=window.__voiden_shims__['@tanstack/react-query'];export default _s;export const {useQuery,useMutation,useQueryClient,useInfiniteQuery,QueryClient,QueryClientProvider,QueryCache,MutationCache,useIsFetching,useIsMutating,useSuspenseQuery,useSuspenseInfiniteQuery,useSuspenseQueries,useQueries,HydrationBoundary,dehydrate,hydrate,focusManager,onlineManager,replaceEqualDeep,hashKey}=_s;`,
