@@ -5,10 +5,43 @@ import {
   getClaimTimestamp,
 } from "../utils/jwtUtils";
 import type { JwtAlgorithm, JwtTemplate } from "../utils/types";
+import { GITIGNORE_FILE, TEMPLATES_FILE, type TemplateStore } from "../utils/templateStore";
 import { Copy, Check, Sparkles, X } from "lucide-react";
 
+type ShowToast = (message: string, type?: "info" | "success" | "warning" | "error") => void;
+
+// Used when no project store is passed in: templates live only in memory.
+const MEMORY_STORE: TemplateStore = {
+  load: async () => [],
+  save: async () => {},
+};
+
+interface CopyButtonProps {
+  text: string;
+  label: string;
+  copied: boolean;
+  onCopy: () => void;
+}
+
+/** Copy button with a short "Copied" confirmation state. */
+const CopyButton = ({ text, label, copied, onCopy }: CopyButtonProps) => (
+  <button
+    onClick={onCopy}
+    disabled={!text}
+    title={copied ? "Copied to clipboard" : `Copy ${label.toLowerCase()} to clipboard`}
+    className="flex items-center gap-1.5 px-3 py-1 text-xs bg-panel hover:bg-active text-text font-medium border border-border rounded transition-colors disabled:opacity-50"
+  >
+    {copied ? <Check size={13} className="text-status-success" /> : <Copy size={13} className="text-comment" />}
+    <span className={copied ? "text-status-success" : ""}>{copied ? "Copied!" : `Copy ${label}`}</span>
+  </button>
+);
+
+const secondaryButtonClass =
+  "px-3 py-1 text-xs bg-panel hover:bg-active text-text border border-border rounded font-medium transition-colors disabled:opacity-50 whitespace-nowrap";
+
 export interface JwtFakerTabProps {
-  showToast?: (message: string, type?: "info" | "success" | "warning" | "error") => void;
+  templateStore?: TemplateStore;
+  showToast?: ShowToast;
   isOpen?: boolean;
   onClose?: () => void;
 }
@@ -27,7 +60,7 @@ const DEFAULT_PAYLOAD = JSON.stringify(
   2
 );
 
-export const JwtFakerTab = ({ showToast, isOpen, onClose }: JwtFakerTabProps = {}) => {
+export const JwtFakerTab = ({ templateStore = MEMORY_STORE, showToast, isOpen, onClose }: JwtFakerTabProps = {}) => {
   if (isOpen === false) return null;
 
   const [algorithm, setAlgorithm] = useState<JwtAlgorithm>("HS256");
@@ -35,29 +68,47 @@ export const JwtFakerTab = ({ showToast, isOpen, onClose }: JwtFakerTabProps = {
   const [headerJson, setHeaderJson] = useState(DEFAULT_HEADER);
   const [payloadJson, setPayloadJson] = useState(DEFAULT_PAYLOAD);
   const [generatedJwt, setGeneratedJwt] = useState("");
-  const [copied, setCopied] = useState(false);
+  const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [activeTab, setActiveTab] = useState<"editor" | "decoder" | "templates">("editor");
   const [inputTokenToDecode, setInputTokenToDecode] = useState("");
   const [parseError, setParseError] = useState<string | null>(null);
 
-  // Saved templates
-  const [templates, setTemplates] = useState<JwtTemplate[]>(() => {
-    try {
-      const saved = localStorage.getItem("__voiden_jwt_templates__");
-      return saved ? JSON.parse(saved) : [];
-    } catch {
-      return [];
-    }
-  });
+  // Saved templates, stored per project in .voiden/jwt-templates.json
+  const [templates, setTemplates] = useState<JwtTemplate[]>([]);
+  const [templatesStatus, setTemplatesStatus] = useState<"loading" | "ready" | "error">("loading");
+  const [templatesError, setTemplatesError] = useState<string | null>(null);
   const [templateName, setTemplateName] = useState("");
+  // The template currently loaded into the generator, so edits can update it.
+  const [loadedTemplateId, setLoadedTemplateId] = useState<string | null>(null);
 
   useEffect(() => {
-    try {
-      localStorage.setItem("__voiden_jwt_templates__", JSON.stringify(templates));
-    } catch {
-      // Ignore storage errors
-    }
-  }, [templates]);
+    let isSubscribed = true;
+    templateStore
+      .load()
+      .then((loaded) => {
+        if (!isSubscribed) return;
+        setTemplates(loaded);
+        setTemplatesStatus("ready");
+      })
+      .catch((err) => {
+        if (!isSubscribed) return;
+        // Leave the file untouched: saving stays disabled until it can be read.
+        setTemplatesError(err instanceof Error ? err.message : String(err));
+        setTemplatesStatus("error");
+      });
+    return () => {
+      isSubscribed = false;
+    };
+  }, [templateStore]);
+
+  const persistTemplates = (next: JwtTemplate[]) => {
+    setTemplates(next);
+    templateStore.save(next).catch((err) => {
+      const msg = err instanceof Error ? err.message : String(err);
+      showToast?.(`Could not save templates to ${TEMPLATES_FILE}: ${msg}`, "error");
+    });
+  };
+  const canSaveTemplates = templatesStatus === "ready";
 
   // Re-generate JWT whenever inputs change
   useEffect(() => {
@@ -100,12 +151,16 @@ export const JwtFakerTab = ({ showToast, isOpen, onClose }: JwtFakerTabProps = {
     };
   }, [algorithm, secret, headerJson, payloadJson]);
 
-  const handleCopy = () => {
-    if (!generatedJwt) return;
-    navigator.clipboard.writeText(generatedJwt);
-    setCopied(true);
-    showToast?.("JWT copied to clipboard!", "success");
-    setTimeout(() => setCopied(false), 2000);
+  const copyToClipboard = async (key: string, text: string, label: string) => {
+    if (!text) return;
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedKey(key);
+      showToast?.(`${label} copied to clipboard`, "success");
+      setTimeout(() => setCopiedKey((current) => (current === key ? null : current)), 2000);
+    } catch {
+      showToast?.(`Could not copy ${label.toLowerCase()} to clipboard`, "error");
+    }
   };
 
   const handleAddClaim = (claimName: string, value: any) => {
@@ -118,8 +173,17 @@ export const JwtFakerTab = ({ showToast, isOpen, onClose }: JwtFakerTabProps = {
     }
   };
 
+  const loadedTemplate = templates.find((t) => t.id === loadedTemplateId) ?? null;
+  const hasTemplateChanges =
+    !!loadedTemplate &&
+    (loadedTemplate.name !== templateName.trim() ||
+      loadedTemplate.algorithm !== algorithm ||
+      loadedTemplate.secret !== secret ||
+      loadedTemplate.header !== headerJson ||
+      loadedTemplate.payload !== payloadJson);
+
   const handleSaveTemplate = () => {
-    if (!templateName.trim()) return;
+    if (!canSaveTemplates || !templateName.trim()) return;
     const newTemplate: JwtTemplate = {
       id: Date.now().toString(),
       name: templateName.trim(),
@@ -128,9 +192,31 @@ export const JwtFakerTab = ({ showToast, isOpen, onClose }: JwtFakerTabProps = {
       header: headerJson,
       payload: payloadJson,
     };
-    setTemplates([...templates, newTemplate]);
-    setTemplateName("");
+    persistTemplates([...templates, newTemplate]);
+    // Keep the new template loaded so further edits update it.
+    setLoadedTemplateId(newTemplate.id);
+    setTemplateName(newTemplate.name);
     showToast?.(`Saved template "${newTemplate.name}"`, "success");
+  };
+
+  const handleUpdateTemplate = () => {
+    if (!canSaveTemplates || !loadedTemplate || !templateName.trim()) return;
+    const updated: JwtTemplate = {
+      ...loadedTemplate,
+      name: templateName.trim(),
+      algorithm,
+      secret,
+      header: headerJson,
+      payload: payloadJson,
+    };
+    persistTemplates(templates.map((t) => (t.id === updated.id ? updated : t)));
+    setTemplateName(updated.name);
+    showToast?.(`Updated template "${updated.name}"`, "success");
+  };
+
+  const handleDetachTemplate = () => {
+    setLoadedTemplateId(null);
+    setTemplateName("");
   };
 
   const handleLoadTemplate = (tpl: JwtTemplate) => {
@@ -138,15 +224,22 @@ export const JwtFakerTab = ({ showToast, isOpen, onClose }: JwtFakerTabProps = {
     setSecret(tpl.secret);
     setHeaderJson(tpl.header);
     setPayloadJson(tpl.payload);
+    setLoadedTemplateId(tpl.id);
+    setTemplateName(tpl.name);
     setActiveTab("editor");
     showToast?.(`Loaded template "${tpl.name}"`, "info");
   };
 
   const handleDeleteTemplate = (id: string) => {
-    setTemplates(templates.filter((t) => t.id !== id));
+    persistTemplates(templates.filter((t) => t.id !== id));
+    if (id === loadedTemplateId) handleDetachTemplate();
   };
 
-  const decoded = decodeJwt(activeTab === "decoder" ? inputTokenToDecode || generatedJwt : generatedJwt);
+  // The decoder starts empty; it only decodes what was pasted or brought in.
+  const tokenToDecode = inputTokenToDecode.trim();
+  const decoded = tokenToDecode ? decodeJwt(tokenToDecode) : null;
+  const decodedHeaderJson = decoded?.isValid ? JSON.stringify(decoded.header, null, 2) : "";
+  const decodedPayloadJson = decoded?.isValid ? JSON.stringify(decoded.payload, null, 2) : "";
 
   return (
     <div className="h-full w-full flex flex-col bg-bg text-text overflow-hidden">
@@ -176,10 +269,7 @@ export const JwtFakerTab = ({ showToast, isOpen, onClose }: JwtFakerTabProps = {
                   ? "bg-active text-text font-medium shadow-sm"
                   : "text-comment hover:text-text hover:bg-hover/50"
               }`}
-              onClick={() => {
-                setActiveTab("decoder");
-                if (!inputTokenToDecode) setInputTokenToDecode(generatedJwt);
-              }}
+              onClick={() => setActiveTab("decoder")}
             >
               Decoder
             </button>
@@ -310,14 +400,12 @@ export const JwtFakerTab = ({ showToast, isOpen, onClose }: JwtFakerTabProps = {
               <div className="space-y-1.5">
                 <div className="flex items-center justify-between">
                   <label className="text-xs font-semibold text-text">Generated Encoded JWT</label>
-                  <button
-                    onClick={handleCopy}
-                    disabled={!generatedJwt}
-                    className="flex items-center gap-1.5 px-3 py-1 text-xs bg-panel hover:bg-active text-text font-medium border border-border rounded transition-colors disabled:opacity-50"
-                  >
-                    {copied ? <Check size={13} className="text-status-success" /> : <Copy size={13} className="text-comment" />}
-                    <span className={copied ? "text-status-success" : ""}>{copied ? "Copied!" : "Copy JWT"}</span>
-                  </button>
+                  <CopyButton
+                    text={generatedJwt}
+                    label="JWT"
+                    copied={copiedKey === "jwt"}
+                    onCopy={() => copyToClipboard("jwt", generatedJwt, "JWT")}
+                  />
                 </div>
                 <textarea
                   readOnly
@@ -327,22 +415,58 @@ export const JwtFakerTab = ({ showToast, isOpen, onClose }: JwtFakerTabProps = {
                 />
               </div>
 
-              {/* Save Template Bar */}
-              <div className="flex items-center gap-2 pt-3 border-t border-border">
-                <input
-                  type="text"
-                  placeholder="Template name (e.g. Admin Token)"
-                  value={templateName}
-                  onChange={(e) => setTemplateName(e.target.value)}
-                  className="flex-1 bg-panel border border-border rounded px-3 py-1.5 text-xs text-text placeholder:text-comment/60 focus:border-accent outline-none transition-colors"
-                />
-                <button
-                  onClick={handleSaveTemplate}
-                  disabled={!templateName.trim()}
-                  className="px-3.5 py-1.5 bg-panel hover:bg-active text-text border border-border text-xs font-medium rounded transition-colors disabled:opacity-50"
-                >
-                  Save as Template
-                </button>
+              {/* Save / Update Template Bar */}
+              <div className="pt-3 border-t border-border space-y-2">
+                {loadedTemplate && (
+                  <div className="flex items-center justify-between gap-2 text-xs">
+                    <span className="text-comment">
+                      Editing template <span className="font-semibold text-text">{loadedTemplate.name}</span>
+                      {hasTemplateChanges && <span className="text-accent"> · Unsaved changes</span>}
+                    </span>
+                    <button
+                      onClick={handleDetachTemplate}
+                      className="text-comment hover:text-text transition-colors"
+                      title="Stop editing this template"
+                    >
+                      Stop editing
+                    </button>
+                  </div>
+                )}
+                <div className="flex items-center gap-2">
+                  <input
+                    type="text"
+                    placeholder="Template name (e.g. Admin Token)"
+                    value={templateName}
+                    onChange={(e) => setTemplateName(e.target.value)}
+                    className="flex-1 bg-panel border border-border rounded px-3 py-1.5 text-xs text-text placeholder:text-comment/60 focus:border-accent outline-none transition-colors"
+                  />
+                  {loadedTemplate ? (
+                    <>
+                      <button
+                        onClick={handleUpdateTemplate}
+                        disabled={!canSaveTemplates || !hasTemplateChanges || !templateName.trim()}
+                        className="px-3.5 py-1.5 bg-active hover:bg-hover text-text border border-border text-xs font-medium rounded transition-colors disabled:opacity-50 whitespace-nowrap"
+                      >
+                        Update Template
+                      </button>
+                      <button
+                        onClick={handleSaveTemplate}
+                        disabled={!canSaveTemplates || !templateName.trim()}
+                        className="px-3.5 py-1.5 bg-panel hover:bg-active text-text border border-border text-xs font-medium rounded transition-colors disabled:opacity-50 whitespace-nowrap"
+                      >
+                        Save as New
+                      </button>
+                    </>
+                  ) : (
+                    <button
+                      onClick={handleSaveTemplate}
+                      disabled={!canSaveTemplates || !templateName.trim()}
+                      className="px-3.5 py-1.5 bg-panel hover:bg-active text-text border border-border text-xs font-medium rounded transition-colors disabled:opacity-50 whitespace-nowrap"
+                    >
+                      Save as Template
+                    </button>
+                  )}
+                </div>
               </div>
             </>
           )}
@@ -350,7 +474,21 @@ export const JwtFakerTab = ({ showToast, isOpen, onClose }: JwtFakerTabProps = {
           {activeTab === "decoder" && (
             <div className="space-y-4">
               <div>
-                <label className="block text-xs font-medium text-comment mb-1.5">JWT Token to Decode</label>
+                <div className="flex items-center justify-between mb-1.5">
+                  <label className="text-xs font-medium text-comment">JWT Token to Decode</label>
+                  <div className="flex items-center gap-2">
+                    {generatedJwt && (
+                      <button onClick={() => setInputTokenToDecode(generatedJwt)} className={secondaryButtonClass}>
+                        Use Generated JWT
+                      </button>
+                    )}
+                    {inputTokenToDecode && (
+                      <button onClick={() => setInputTokenToDecode("")} className={secondaryButtonClass}>
+                        Clear
+                      </button>
+                    )}
+                  </div>
+                </div>
                 <textarea
                   rows={4}
                   value={inputTokenToDecode}
@@ -360,19 +498,39 @@ export const JwtFakerTab = ({ showToast, isOpen, onClose }: JwtFakerTabProps = {
                 />
               </div>
 
-              {decoded.isValid ? (
+              {!decoded ? (
+                <div className="text-xs text-comment text-center py-10">
+                  Paste a JWT above to see its decoded header and payload.
+                </div>
+              ) : decoded.isValid ? (
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                  <div>
-                    <span className="block text-xs font-semibold text-accent mb-1.5">Decoded Header</span>
+                  <div className="min-w-0">
+                    <div className="flex items-center justify-between mb-1.5">
+                      <span className="text-xs font-semibold text-accent">Decoded Header</span>
+                      <CopyButton
+                        text={decodedHeaderJson}
+                        label="Header"
+                        copied={copiedKey === "header"}
+                        onCopy={() => copyToClipboard("header", decodedHeaderJson, "Header")}
+                      />
+                    </div>
                     <pre className="font-mono text-xs bg-panel border border-border rounded p-2.5 overflow-x-auto text-text">
-                      {JSON.stringify(decoded.header, null, 2)}
+                      {decodedHeaderJson}
                     </pre>
                   </div>
 
-                  <div>
-                    <span className="block text-xs font-semibold text-alt mb-1.5">Decoded Payload</span>
+                  <div className="min-w-0">
+                    <div className="flex items-center justify-between mb-1.5">
+                      <span className="text-xs font-semibold text-alt">Decoded Payload</span>
+                      <CopyButton
+                        text={decodedPayloadJson}
+                        label="Payload"
+                        copied={copiedKey === "payload"}
+                        onCopy={() => copyToClipboard("payload", decodedPayloadJson, "Payload")}
+                      />
+                    </div>
                     <pre className="font-mono text-xs bg-panel border border-border rounded p-2.5 overflow-x-auto text-text">
-                      {JSON.stringify(decoded.payload, null, 2)}
+                      {decodedPayloadJson}
                     </pre>
                   </div>
                 </div>
@@ -386,7 +544,20 @@ export const JwtFakerTab = ({ showToast, isOpen, onClose }: JwtFakerTabProps = {
 
           {activeTab === "templates" && (
             <div className="space-y-3">
-              {templates.length === 0 ? (
+              {templateStore !== MEMORY_STORE && (
+                <div className="text-[11px] text-comment">
+                  Saved in <span className="font-mono">{TEMPLATES_FILE}</span> for this project and listed in{" "}
+                  <span className="font-mono">{GITIGNORE_FILE}</span>, so secrets aren't committed to git.
+                </div>
+              )}
+              {templatesStatus === "loading" ? (
+                <div className="text-xs text-comment text-center py-10">Loading templates…</div>
+              ) : templatesStatus === "error" ? (
+                <div className="text-xs text-status-error bg-status-error/10 border border-status-error/30 rounded p-3">
+                  Could not read {TEMPLATES_FILE}: {templatesError}. Fix or remove the file, then reopen this tab.
+                  Saving templates is disabled so the file isn't overwritten.
+                </div>
+              ) : templates.length === 0 ? (
                 <div className="text-xs text-comment text-center py-10">
                   No saved templates yet. Customize claims in the Generator and click "Save as Template".
                 </div>
@@ -397,7 +568,10 @@ export const JwtFakerTab = ({ showToast, isOpen, onClose }: JwtFakerTabProps = {
                     className="flex items-center justify-between p-3 border border-border rounded bg-panel hover:bg-surface transition-colors"
                   >
                     <div>
-                      <div className="text-xs font-semibold text-text">{tpl.name}</div>
+                      <div className="text-xs font-semibold text-text">
+                        {tpl.name}
+                        {tpl.id === loadedTemplateId && <span className="font-normal text-accent"> · Loaded</span>}
+                      </div>
                       <div className="text-[11px] text-comment mt-0.5">
                         Alg: {tpl.algorithm} | Key: {tpl.secret || "(none)"}
                       </div>
